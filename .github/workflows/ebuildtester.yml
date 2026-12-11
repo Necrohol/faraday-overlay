@@ -1,0 +1,107 @@
+name: Validate ebuilds
+
+on:
+  pull_request:
+    paths:
+      - "**/*.ebuild"
+      - "**/Manifest"
+      - "metadata/layout.conf"
+      - "profiles/repo_name"
+      - ".github/workflows/ebuildtester.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "**/*.ebuild"
+      - "**/Manifest"
+      - "metadata/layout.conf"
+      - "profiles/repo_name"
+      - ".github/workflows/ebuildtester.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-ebuilds:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out overlay
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Determine packages to test
+        id: packages
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            files="$(git ls-files)"
+          else
+            base="${PR_BASE:-${PUSH_BASE:-}}"
+            if [[ -z "${base}" || "${base}" =~ ^0+$ ]]; then
+              files="$(git ls-files)"
+            else
+              files="$(git diff --name-only "${base}" "${GITHUB_SHA}")"
+            fi
+          fi
+
+          atoms="$(
+            printf '%s\n' "${files}" |
+              awk -F/ 'NF >= 3 && ($NF ~ /\.ebuild$/ || $NF == "Manifest") { print $1 "/" $2 }' |
+              sort -u
+          )"
+
+          if [[ -z "${atoms}" ]]; then
+            echo "No package ebuilds changed."
+            echo "atoms=" >> "${GITHUB_OUTPUT}"
+          else
+            {
+              echo "atoms<<EOF"
+              echo "${atoms}"
+              echo "EOF"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Set up Python
+        if: steps.packages.outputs.atoms != ''
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install ebuildtester
+        if: steps.packages.outputs.atoms != ''
+        run: python -m pip install ebuildtester==48 tomli
+
+      - name: Clone Gentoo and Pentoo repositories
+        if: steps.packages.outputs.atoms != ''
+        run: |
+          git clone --depth 1 https://github.com/gentoo/gentoo.git "${RUNNER_TEMP}/gentoo"
+          git clone --depth 1 https://github.com/pentoo/pentoo-overlay.git "${RUNNER_TEMP}/pentoo-overlay"
+
+      - name: Check Docker
+        if: steps.packages.outputs.atoms != ''
+        run: docker info
+
+      - name: Test changed packages
+        if: steps.packages.outputs.atoms != ''
+        env:
+          PACKAGE_ATOMS: ${{ steps.packages.outputs.atoms }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t atoms <<< "${PACKAGE_ATOMS}"
+          ebuildtester \
+            --portage-dir "${RUNNER_TEMP}/gentoo" \
+            --overlay-dir "${GITHUB_WORKSPACE}" \
+            --overlay-dir "${RUNNER_TEMP}/pentoo-overlay" \
+            --unstable \
+            --pull \
+            --rm \
+            --batch \
+            --atom "${atoms[@]}"
